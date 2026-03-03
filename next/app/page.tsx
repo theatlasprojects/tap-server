@@ -6,7 +6,7 @@ import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import QRCode from "qrcode";
 import { AnimatePresence, motion } from "framer-motion";
-import { QrCode } from 'lucide-react';
+import { QrCode } from "lucide-react";
 
 type ServerReady = {
     url: string;
@@ -15,10 +15,10 @@ type ServerReady = {
     device_name: string;
 };
 
-type RemoteAction = { action: string };
+type RemoteAction = { action: string; detail?: string | null };
 
 type AuthFailed = {
-    reason: "missing" | "bad_format" | "forbidden" | "not_found";
+    reason: "missing" | "bad_format" | "forbidden" | "not_found" | "not_paired" | "paired_to_other";
     from?: string;
     path?: string;
 };
@@ -67,6 +67,7 @@ export default function Page() {
     const [qrOpen, setQrOpen] = useState(false);
     const [qrHover, setQrHover] = useState(false);
     const [log, setLog] = useState<LogItem[]>([]);
+    const [resetBusy, setResetBusy] = useState(false);
     const hoverTimer = useRef<number | null>(null);
 
     function push(kind: LogKind, title: string, detail?: string) {
@@ -79,12 +80,25 @@ export default function Page() {
             width: 720,
             margin: 1,
             errorCorrectionLevel: "M",
-            color: {
-                dark: "#000000",
-                light: "#FFFFFF",
-            },
+            color: { dark: "#000000", light: "#FFFFFF" },
         });
         setQrDataUrl(url);
+    }
+
+    async function doResetPairing() {
+        try {
+            setResetBusy(true);
+            const updated = await invoke<ServerReady | null>("reset_pairing");
+            if (updated) {
+                setServer(updated);
+                await buildQr(updated);
+                push("info", "Pairing reset", "New QR token generated");
+            }
+        } catch (e) {
+            push("auth_fail", "Reset failed", String((e as Error)?.message ?? e));
+        } finally {
+            setResetBusy(false);
+        }
     }
 
     useEffect(() => {
@@ -109,7 +123,33 @@ export default function Page() {
             });
 
             unlistenAction = await listen<RemoteAction>("remote_action", (e) => {
-                push("action", "Command", e.payload.action);
+                const a = e.payload.action;
+
+                if (a === "keypress") {
+                    const k = e.payload.detail ? `Key: ${e.payload.detail}` : "Key: —";
+                    push("action", "Keypress", k);
+                    return;
+                }
+
+                if (a === "paired") {
+                    if (e.payload.action === "paired") {
+                        setQrOpen(false);
+                    }
+                    push("action", "Paired", e.payload.detail ? `Phone: ${e.payload.detail}` : undefined);
+                    return;
+                }
+
+                if (a === "unpaired") {
+                    push("action", "Unpaired", e.payload.detail ? `From: ${e.payload.detail}` : undefined);
+                    return;
+                }
+
+                if (a === "reset_pairing") {
+                    push("info", "Pairing reset");
+                    return;
+                }
+
+                push("action", "Command", e.payload.detail ? `${a} • ${e.payload.detail}` : a);
             });
 
             unlistenAuth = await listen<AuthFailed>("auth_failed", (e) => {
@@ -193,11 +233,17 @@ export default function Page() {
                                     )}
                                 </div>
 
-                                {server && (
-                                    <span className="text-xs text-zinc-500">
-                                        {server.port}
-                                    </span>
-                                )}
+                                <button
+                                    type="button"
+                                    onClick={doResetPairing}
+                                    disabled={!server || resetBusy}
+                                    className={[
+                                        "rounded-full bg-zinc-900/35 px-3 py-1.5 text-xs text-zinc-300 ring-1 ring-zinc-800/60 transition",
+                                        server && !resetBusy ? "hover:bg-zinc-900/50" : "opacity-60",
+                                    ].join(" ")}
+                                >
+                                    {resetBusy ? "resetting…" : "Reset pairing"}
+                                </button>
                             </div>
 
                             <div className="mt-5">
@@ -223,11 +269,9 @@ export default function Page() {
                                 qrHover && canShowQr ? "ring-zinc-700/80" : "",
                             ].join(" ")}
                         >
-
                             <div className="flex items-start justify-between gap-4">
                                 <div className="flex items-center gap-3">
                                     <QrCode />
-
                                     <div>
                                         <div className="text-sm font-medium text-zinc-100">
                                             Pair device
@@ -247,7 +291,7 @@ export default function Page() {
 
                             <div className="mt-5 text-xs text-zinc-500">
                                 {canShowQr
-                                    ? "This code contains an access token."
+                                    ? "This code is only used once for pairing."
                                     : "QR will appear when the server is ready."}
                             </div>
                         </button>
@@ -339,7 +383,7 @@ export default function Page() {
                                         Pairing QR
                                     </div>
                                     <div className="mt-1 text-xs text-zinc-500">
-                                        Scan to import URL + token.
+                                        Scan to pair.
                                     </div>
                                 </div>
                                 <button

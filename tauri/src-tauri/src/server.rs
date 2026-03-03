@@ -1,5 +1,8 @@
 // src-tauri/src/server.rs
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex},
+};
 
 use axum::{
     extract::{ConnectInfo, State},
@@ -20,25 +23,53 @@ use crate::{media, AppState, ServerReadyEvent};
 #[derive(Clone)]
 pub struct ServerState {
     pub app: AppHandle,
-    token: String,
+    token: Arc<Mutex<String>>,
+    paired_ip: Arc<Mutex<Option<IpAddr>>>,
 }
 
 impl ServerState {
     pub fn new(app: AppHandle) -> Self {
         Self {
             app,
-            token: random_token(),
+            token: Arc::new(Mutex::new(random_token())),
+            paired_ip: Arc::new(Mutex::new(None)),
         }
     }
 
-    fn token(&self) -> &str {
-        &self.token
+    fn token(&self) -> String {
+        self.token.lock().unwrap().clone()
     }
+
+    fn is_paired(&self) -> bool {
+        self.paired_ip.lock().unwrap().is_some()
+    }
+
+    fn paired_ip(&self) -> Option<IpAddr> {
+        *self.paired_ip.lock().unwrap()
+    }
+
+    fn set_paired_ip(&self, ip: IpAddr) {
+        *self.paired_ip.lock().unwrap() = Some(ip);
+    }
+
+    fn clear_pairing_and_rotate_token(&self) -> String {
+        *self.paired_ip.lock().unwrap() = None;
+        let new_token = random_token();
+        *self.token.lock().unwrap() = new_token.clone();
+        new_token
+    }
+}
+
+#[derive(Clone)]
+pub struct HttpCtx {
+    pub server: Arc<ServerState>,
+    pub app_state: AppState,
 }
 
 #[derive(Serialize, Clone)]
 pub struct FrontendEvent {
     pub action: &'static str,
+    pub detail: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -49,7 +80,7 @@ pub struct ActionResponse {
 
 #[derive(Serialize, Clone)]
 pub struct AuthFailedEvent {
-    pub reason: &'static str, // "missing" | "bad_format" | "forbidden" | "not_found"
+    pub reason: &'static str, // "missing" | "bad_format" | "forbidden" | "not_found" | "not_paired" | "paired_to_other"
     pub from: Option<String>,
     pub path: Option<String>,
 }
@@ -87,7 +118,6 @@ fn emit_auth_failed(app: &AppHandle, reason: &'static str, from: Option<String>,
 }
 
 fn validate_bearer(expected_token: &str, value: &str) -> Result<(), &'static str> {
-    // Accept "Bearer <token>" with flexible whitespace and case.
     let v = value.trim();
     let mut parts = v.split_whitespace();
     let Some(scheme) = parts.next() else { return Err("bad_format"); };
@@ -96,35 +126,60 @@ fn validate_bearer(expected_token: &str, value: &str) -> Result<(), &'static str
     if !scheme.eq_ignore_ascii_case("bearer") {
         return Err("bad_format");
     }
-
     if token != expected_token {
         return Err("forbidden");
     }
-
     Ok(())
 }
 
-async fn auth_middleware(
+/// Pairing rules:
+/// - POST /pair: requires Bearer token from QR. If not already paired, binds pairing to request IP.
+/// - After paired: ALL endpoints (including /unpair) accept requests ONLY from paired IP, no token.
+/// - POST /unpair: from paired IP clears pairing + rotates token (so QR changes).
+async fn pairing_middleware(
     State(state): State<Arc<ServerState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    let from = Some(addr.ip().to_string());
-    let path = Some(req.uri().path().to_string());
+    let from_ip = addr.ip();
+    let path_str = req.uri().path().to_string();
+
+    if let Some(paired) = state.paired_ip() {
+        if from_ip != paired {
+            emit_auth_failed(
+                &state.app,
+                "paired_to_other",
+                Some(from_ip.to_string()),
+                Some(path_str),
+            );
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        return next.run(req).await;
+    }
+
+    if path_str != "/pair" {
+        emit_auth_failed(
+            &state.app,
+            "not_paired",
+            Some(from_ip.to_string()),
+            Some(path_str),
+        );
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
 
     let Some(hv) = req.headers().get(header::AUTHORIZATION) else {
-        emit_auth_failed(&state.app, "missing", from, path);
+        emit_auth_failed(&state.app, "missing", Some(from_ip.to_string()), Some(path_str));
         return StatusCode::UNAUTHORIZED.into_response();
     };
 
     let Ok(hv) = hv.to_str() else {
-        emit_auth_failed(&state.app, "bad_format", from, path);
+        emit_auth_failed(&state.app, "bad_format", Some(from_ip.to_string()), Some(path_str));
         return StatusCode::UNAUTHORIZED.into_response();
     };
 
-    if let Err(reason) = validate_bearer(state.token(), hv) {
-        emit_auth_failed(&state.app, reason, from, path);
+    if let Err(reason) = validate_bearer(&state.token(), hv) {
+        emit_auth_failed(&state.app, reason, Some(from_ip.to_string()), Some(path_str));
         return StatusCode::FORBIDDEN.into_response();
     }
 
@@ -134,9 +189,10 @@ async fn auth_middleware(
 async fn emit_and_run(
     state: Arc<ServerState>,
     action: &'static str,
+    detail: Option<String>,
     job: fn() -> Result<(), String>,
 ) -> Json<ActionResponse> {
-    let _ = state.app.emit("remote_action", FrontendEvent { action });
+    let _ = state.app.emit("remote_action", FrontendEvent { action, detail });
 
     tauri::async_runtime::spawn_blocking(move || {
         if let Err(e) = job() {
@@ -147,32 +203,32 @@ async fn emit_and_run(
     Json(ActionResponse { ok: true, action })
 }
 
-async fn play_pause(State(state): State<Arc<ServerState>>) -> Json<ActionResponse> {
-    emit_and_run(state, "play_pause", media::play_pause).await
+async fn play_pause(State(ctx): State<HttpCtx>) -> Json<ActionResponse> {
+    emit_and_run(ctx.server.clone(), "play_pause", None, media::play_pause).await
 }
 
-async fn next_track(State(state): State<Arc<ServerState>>) -> Json<ActionResponse> {
-    emit_and_run(state, "next", media::next_track).await
+async fn next_track(State(ctx): State<HttpCtx>) -> Json<ActionResponse> {
+    emit_and_run(ctx.server.clone(), "next", None, media::next_track).await
 }
 
-async fn prev_track(State(state): State<Arc<ServerState>>) -> Json<ActionResponse> {
-    emit_and_run(state, "prev", media::prev_track).await
+async fn prev_track(State(ctx): State<HttpCtx>) -> Json<ActionResponse> {
+    emit_and_run(ctx.server.clone(), "prev", None, media::prev_track).await
 }
 
-async fn volume_up(State(state): State<Arc<ServerState>>) -> Json<ActionResponse> {
-    emit_and_run(state, "volume_up", media::volume_up).await
+async fn volume_up(State(ctx): State<HttpCtx>) -> Json<ActionResponse> {
+    emit_and_run(ctx.server.clone(), "volume_up", None, media::volume_up).await
 }
 
-async fn volume_down(State(state): State<Arc<ServerState>>) -> Json<ActionResponse> {
-    emit_and_run(state, "volume_down", media::volume_down).await
+async fn volume_down(State(ctx): State<HttpCtx>) -> Json<ActionResponse> {
+    emit_and_run(ctx.server.clone(), "volume_down", None, media::volume_down).await
 }
 
-async fn volume_mute(State(state): State<Arc<ServerState>>) -> Json<ActionResponse> {
-    emit_and_run(state, "mute", media::volume_mute).await
+async fn volume_mute(State(ctx): State<HttpCtx>) -> Json<ActionResponse> {
+    emit_and_run(ctx.server.clone(), "mute", None, media::volume_mute).await
 }
 
 async fn press_key(
-    State(state): State<Arc<ServerState>>,
+    State(ctx): State<HttpCtx>,
     Json(body): Json<KeyPressBody>,
 ) -> Result<Json<ActionResponse>, StatusCode> {
     let key = body.key.trim();
@@ -181,7 +237,13 @@ async fn press_key(
     }
 
     let key = key.to_string();
-    let _ = state.app.emit("remote_action", FrontendEvent { action: "keypress" });
+    let _ = ctx.server.app.emit(
+        "remote_action",
+        FrontendEvent {
+            action: "keypress",
+            detail: Some(key.clone()),
+        },
+    );
 
     tauri::async_runtime::spawn_blocking(move || {
         if let Err(e) = media::keypress_any(&key) {
@@ -189,19 +251,64 @@ async fn press_key(
         }
     });
 
-    Ok(Json(ActionResponse {
-        ok: true,
-        action: "keypress",
-    }))
+    Ok(Json(ActionResponse { ok: true, action: "keypress" }))
+}
+
+async fn pair(
+    State(ctx): State<HttpCtx>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Result<Json<ActionResponse>, StatusCode> {
+    if ctx.server.is_paired() {
+        return Err(StatusCode::CONFLICT);
+    }
+
+    let ip = addr.ip();
+    ctx.server.set_paired_ip(ip);
+
+    let _ = ctx.server.app.emit(
+        "remote_action",
+        FrontendEvent {
+            action: "paired",
+            detail: Some(ip.to_string()),
+        },
+    );
+
+    Ok(Json(ActionResponse { ok: true, action: "paired" }))
+}
+
+async fn unpair(
+    State(ctx): State<HttpCtx>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Result<Json<ActionResponse>, StatusCode> {
+    let ip = addr.ip();
+    let new_token = ctx.server.clear_pairing_and_rotate_token();
+
+    // Re-emit server_ready with updated token so the desktop UI QR refreshes.
+    let current_ready = ctx.app_state.server_ready.lock().unwrap().clone();
+    if let Some(mut ready) = current_ready {
+        ready.token = new_token;
+        *ctx.app_state.server_ready.lock().unwrap() = Some(ready.clone());
+        let _ = ctx.server.app.emit("server_ready", ready);
+    }
+
+    let _ = ctx.server.app.emit(
+        "remote_action",
+        FrontendEvent {
+            action: "unpaired",
+            detail: Some(ip.to_string()),
+        },
+    );
+
+    Ok(Json(ActionResponse { ok: true, action: "unpaired" }))
 }
 
 async fn not_found(
-    State(state): State<Arc<ServerState>>,
+    State(ctx): State<HttpCtx>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     req: Request<axum::body::Body>,
 ) -> impl IntoResponse {
     emit_auth_failed(
-        &state.app,
+        &ctx.server.app,
         "not_found",
         Some(addr.ip().to_string()),
         Some(req.uri().path().to_string()),
@@ -223,11 +330,44 @@ async fn bind_first_available(ports: &[u16]) -> Result<(TcpListener, SocketAddr)
     ))
 }
 
+pub fn reset_pairing(state: &Arc<ServerState>, app_state: &AppState) -> Option<ServerReadyEvent> {
+    let new_token = state.clear_pairing_and_rotate_token();
+
+    let mut guard = app_state.server_ready.lock().unwrap();
+    let ready = guard.clone()?;
+    let updated = ServerReadyEvent {
+        url: ready.url.clone(),
+        port: ready.port,
+        token: new_token,
+        device_name: ready.device_name.clone(),
+    };
+
+    *guard = Some(updated.clone());
+    let _ = state.app.emit("server_ready", updated.clone());
+
+    let _ = state.app.emit(
+        "remote_action",
+        FrontendEvent {
+            action: "reset_pairing",
+            detail: None,
+        },
+    );
+
+    Some(updated)
+}
+
 pub async fn run_http_server(
     state: Arc<ServerState>,
     app_state: AppState,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let protected = Router::new()
+    let ctx = HttpCtx {
+        server: state.clone(),
+        app_state: app_state.clone(),
+    };
+
+    let router = Router::new()
+        .route("/pair", post(pair))
+        .route("/unpair", post(unpair))
         .route("/play_pause", post(play_pause))
         .route("/next", post(next_track))
         .route("/prev", post(prev_track))
@@ -235,11 +375,12 @@ pub async fn run_http_server(
         .route("/volume/down", post(volume_down))
         .route("/volume/mute", post(volume_mute))
         .route("/keypress", post(press_key))
-        .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware));
-
-    let router = protected
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            pairing_middleware,
+        ))
         .fallback(not_found)
-        .with_state(state.clone());
+        .with_state(ctx);
 
     let candidates: [u16; 6] = [5421, 5422, 5423, 5424, 5425, 5426];
     let (listener, bound_addr) = bind_first_available(&candidates).await?;
@@ -255,7 +396,7 @@ pub async fn run_http_server(
     let ready = ServerReadyEvent {
         url: url.clone(),
         port: bound_addr.port(),
-        token: state.token().to_string(),
+        token: state.token(),
         device_name,
     };
 
@@ -267,7 +408,6 @@ pub async fn run_http_server(
         bound_addr.port(),
         url
     );
-    println!("Auth bearer token: {}", state.token());
 
     axum::serve(
         listener,

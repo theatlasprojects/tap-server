@@ -12,6 +12,7 @@ where
 }
 
 fn send_key(key: Key) -> Result<(), String> {
+    // Enigo click is down+up, so you’re not “stuck key-down”.
     with_enigo(|e| e.key(key, Direction::Click))
 }
 
@@ -41,13 +42,31 @@ pub fn volume_mute() -> Result<(), String> {
 
 pub fn keypress_any(key: &str) -> Result<(), String> {
     let s = key.trim();
+    if s.is_empty() {
+        return Err("empty key".to_string());
+    }
+
+    // Support "Shift+N" (and similar) as a safe, limited combo format.
+    // Format: "Shift+X" where X is a single ASCII letter.
+    let lower = s.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("shift+") {
+        if rest.len() == 1 {
+            let ch = rest.chars().next().unwrap();
+            if ch.is_ascii_alphabetic() {
+                return with_enigo(|e| {
+                    e.key(Key::Shift, Direction::Press)?;
+                    e.text(&ch.to_string())?;
+                    e.key(Key::Shift, Direction::Release)
+                });
+            }
+        }
+        return Err(format!("unsupported key combo: {key}"));
+    }
 
     if s.len() == 1 {
         let ch = s.chars().next().unwrap();
         return with_enigo(|e| e.text(&ch.to_string()));
     }
-
-    let lower = s.to_ascii_lowercase();
 
     match lower.as_str() {
         "enter" => send_key(Key::Return),
