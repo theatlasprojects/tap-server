@@ -32,4 +32,4 @@ The session token encoded in the QR code is the primary access control mechanism
 
 ## Related
 
-- [atlas-tap-app](https://github.com/theatlasprojects/tap-app) — the React Native mobile client
+- [tap-app](https://github.com/theatlasprojects/tap-app) — the React Native mobile client
