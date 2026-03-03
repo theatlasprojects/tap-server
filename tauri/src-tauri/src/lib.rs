@@ -1,4 +1,3 @@
-// src-tauri/src/lib.rs
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;

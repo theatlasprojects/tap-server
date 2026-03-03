@@ -132,10 +132,9 @@ fn validate_bearer(expected_token: &str, value: &str) -> Result<(), &'static str
     Ok(())
 }
 
-/// Pairing rules:
-/// - POST /pair: requires Bearer token from QR. If not already paired, binds pairing to request IP.
-/// - After paired: ALL endpoints (including /unpair) accept requests ONLY from paired IP, no token.
-/// - POST /unpair: from paired IP clears pairing + rotates token (so QR changes).
+// - POST /pair requiring bearer token (pairs to IP address from request)
+//   after pair, endpoints will only accept requests from this IP
+// - POST /unpair from paired IP clears pairing + rotates token (so QR changes).
 async fn pairing_middleware(
     State(state): State<Arc<ServerState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -283,7 +282,7 @@ async fn unpair(
     let ip = addr.ip();
     let new_token = ctx.server.clear_pairing_and_rotate_token();
 
-    // Re-emit server_ready with updated token so the desktop UI QR refreshes.
+    // re-emit server ready event for UI to update code
     let current_ready = ctx.app_state.server_ready.lock().unwrap().clone();
     if let Some(mut ready) = current_ready {
         ready.token = new_token;

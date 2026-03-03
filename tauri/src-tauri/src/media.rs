@@ -1,4 +1,3 @@
-// src-tauri/src/media.rs
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 
 fn with_enigo<F>(f: F) -> Result<(), String>
@@ -12,7 +11,6 @@ where
 }
 
 fn send_key(key: Key) -> Result<(), String> {
-    // Enigo click is down+up, so you’re not “stuck key-down”.
     with_enigo(|e| e.key(key, Direction::Click))
 }
 
