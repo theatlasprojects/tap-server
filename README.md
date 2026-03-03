@@ -4,16 +4,16 @@ Server component of Atlas Tap. Runs on your desktop and listens for commands fro
 
 ## Overview
 
-Atlas Tap is a phone-as-remote system built for desktop media control. This is the server side — a [Tauri](https://tauri.app/) application with a Rust backend for keypress injection and a React frontend for the local control interface.
+Atlas Tap is a phone-as-remote system built for desktop media control. This is the server side, a [Tauri](https://tauri.app/) application with a Rust backend for keypress injection and a React frontend for the local control interface.
 
 When running, the server generates a QR code containing the machine's IP and a session token. Scanning that QR code from the mobile app pairs the phone to the server for the duration of the session.
 
 ## Stack
 
-- **Tauri** — desktop application framework
-- **Rust** — backend logic and keypress injection
-- **Tokio** — async runtime
-- **React** — local UI
+- **Tauri** - desktop application framework
+- **Rust** - backend logic and keypress injection
+- **Tokio** - async runtime
+- **React** - local UI
 
 ## How It Works
 
@@ -24,7 +24,7 @@ When running, the server generates a QR code containing the machine's IP and a s
 
 ## Presets
 
-Presets define mappings between UI buttons and keybinds for specific applications. Each preset targets a particular media player and maps common actions — captions, skip intro, playback control — to the appropriate keys. New presets can be added without modifying core logic.
+Presets define mappings between UI buttons and keybinds for specific applications. Each preset targets a particular media player and maps common actions, captions, skip intro, playback control, to the appropriate keys. New presets can be added without modifying core logic.
 
 ## Security
 
